@@ -15,6 +15,7 @@ struct PataApp: App {
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1200, height: 780)
         .commands {
+            TextEditingCommands()
             CommandGroup(replacing: .sidebar) {
                 Button(AppState.shared.isSidebarVisible ? "隐藏侧边栏" : "显示侧边栏") {
                     AppState.shared.toggleSidebar()

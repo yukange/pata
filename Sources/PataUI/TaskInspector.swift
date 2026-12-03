@@ -7,6 +7,7 @@ public struct TaskInspector: View {
     let taskId: String
 
     @State private var newActivityBody: String = ""
+    @State private var newActivityNoteRefs: [String: String] = [:]
     @State private var showDeleteConfirm: Bool = false
     @State private var showDeleteActivityConfirm: Bool = false
     @State private var activityPendingDeletionId: String? = nil
@@ -33,6 +34,7 @@ public struct TaskInspector: View {
     // Activity editing & hover states
     @State private var editingActivityId: String? = nil
     @State private var editingActivityDraft: String = ""
+    @State private var editingActivityNoteRefs: [String: String] = [:]
     @State private var hoveredActivityId: String? = nil
 
     public init(state: AppState, taskId: String) {
@@ -115,17 +117,19 @@ public struct TaskInspector: View {
                         // Activities & Status Events Section
                         activitiesSection(t)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(20)
                 }
 
                 // Bottom Activity Composer
                 ActivityComposerBox(
                     text: $newActivityBody,
+                    pendingNoteRefs: $newActivityNoteRefs,
                     placeholder: "记录进展...",
                     fontSize: 12,
                     inputHeight: 52,
                     state: state,
-                    onSubmit: { body in submitActivity(body) }
+                    onSubmitWithRefs: { body, refs in submitActivity(body, noteRefs: refs) }
                 )
                 .padding(12)
             }
@@ -143,6 +147,10 @@ public struct TaskInspector: View {
                 titleSaveError = nil
                 descSaveError = nil
                 cancelAddTag()
+                newActivityNoteRefs.removeAll()
+                editingActivityId = nil
+                editingActivityDraft = ""
+                editingActivityNoteRefs.removeAll()
             }
             .onChange(of: task?.title) {
                 if !isTitleFocused && titleAutoSaveWorkItem == nil {
@@ -693,6 +701,7 @@ public struct TaskInspector: View {
                             HStack(spacing: 6) {
                                 Button(action: {
                                     editingActivityDraft = item.text
+                                    editingActivityNoteRefs = item.noteRefs
                                     editingActivityId = item.id
                                 }) {
                                     Image(systemName: "pencil")
@@ -718,47 +727,26 @@ public struct TaskInspector: View {
                     }
 
                     if editingActivityId == item.id {
-                        VStack(alignment: .trailing, spacing: 6) {
-                            TextEditor(text: $editingActivityDraft)
-                                .font(.system(size: 14))
-                                .frame(minHeight: 48, maxHeight: 120)
-                                .scrollContentBackground(.hidden)
-                                .padding(6)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 6)
-                                        .fill(Color.primary.opacity(0.03))
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6)
-                                        .stroke(borderColor, lineWidth: 1)
-                                )
-
-                            HStack(spacing: 8) {
-                                Button("取消") {
-                                    editingActivityId = nil
-                                    editingActivityDraft = ""
-                                }
-                                .buttonStyle(.plain)
-                                .font(.system(size: 11))
-                                .foregroundColor(.secondary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-
-                                Button(action: {
-                                    updateActivity(id: item.id, body: editingActivityDraft)
-                                }) {
-                                    Text("保存")
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundColor(state.effectiveAccentOnColor)
-                                        .padding(.horizontal, 9)
-                                        .padding(.vertical, 3)
-                                        .background(RoundedRectangle(cornerRadius: 5).fill(state.effectiveAccentColor))
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(editingActivityDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        ActivityComposerBox(
+                            text: $editingActivityDraft,
+                            pendingNoteRefs: $editingActivityNoteRefs,
+                            placeholder: "编辑进展...",
+                            fontSize: 13,
+                            inputHeight: 68,
+                            buttonText: "保存 ⌘↵",
+                            dropdownPlacement: .above,
+                            state: state,
+                            onCancel: {
+                                editingActivityId = nil
+                                editingActivityDraft = ""
+                                editingActivityNoteRefs.removeAll()
+                            },
+                            onSubmitWithRefs: { body, refs in
+                                updateActivity(id: item.id, body: body, noteRefs: refs)
                             }
-                        }
+                        )
                         .padding(.top, 2)
+                        .zIndex(50)
                     } else {
                         ActivityTextView(text: item.text, state: state, noteRefs: item.noteRefs)
                             .padding(.top, 1)
@@ -770,17 +758,37 @@ public struct TaskInspector: View {
                     RoundedRectangle(cornerRadius: 6)
                         .fill(hoveredActivityId == item.id ? Color.primary.opacity(0.02) : Color.clear)
                 )
+                .contentShape(Rectangle())
                 .onHover { h in
                     hoveredActivityId = h ? item.id : nil
                 }
                 .contextMenu {
                     Button("编辑") {
                         editingActivityDraft = item.text
+                        editingActivityNoteRefs = item.noteRefs
                         editingActivityId = item.id
                     }
                     Button("删除", role: .destructive) {
                         activityPendingDeletionId = item.id
                         showDeleteActivityConfirm = true
+                    }
+
+                    let files = ActivityFileHelper.extractReferencedFiles(from: item.text)
+                    if !files.isEmpty {
+                        Divider()
+                        ForEach(files, id: \.self) { fileRef in
+                            if let abs = ActivityFileHelper.resolveVaultFilePath(fileRef, vault: state.vault) {
+                                let filename = (abs as NSString).lastPathComponent
+                                Button("打开 \(filename)") {
+                                    NSWorkspace.shared.open(URL(fileURLWithPath: abs))
+                                }
+                                Button("在 Finder 中显示 \(filename)") {
+                                    if let v = state.vault {
+                                        NSWorkspace.shared.selectFile(abs, inFileViewerRootedAtPath: v.rootPath)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 .padding(.vertical, 2)
@@ -822,28 +830,45 @@ public struct TaskInspector: View {
         }
     }
 
-    private func submitActivity(_ bodyText: String? = nil) {
+    private func submitActivity(_ bodyText: String? = nil, noteRefs: [String: String]? = nil) {
         let textToUse = bodyText ?? newActivityBody
         let clean = textToUse.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, let v = state.vault else { return }
 
+        let finalRefs = ActivityFileHelper.resolveNoteRefs(
+            body: clean,
+            preferredRefs: noteRefs ?? newActivityNoteRefs,
+            vault: v
+        )
+
         do {
-            _ = try v.createActivity(taskId: taskId, date: state.todayDateString, body: clean)
+            _ = try v.createActivity(taskId: taskId, date: state.todayDateString, body: clean, noteRefs: finalRefs)
             LogoAnimationCoordinator.shared.playSuccess()
             newActivityBody = ""
+            newActivityNoteRefs.removeAll()
             state.objectWillChange.send()
         } catch {
             print("Failed to add activity:", error)
         }
     }
 
-    private func updateActivity(id: String, body: String) {
+    private func updateActivity(id: String, body: String, noteRefs: [String: String]? = nil) {
         let clean = body.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, let v = state.vault else { return }
+
+        let existingRefs = task?.activities.first(where: { $0.id == id })?.noteRefs ?? [:]
+        let mergedPreferred = existingRefs.merging(noteRefs ?? [:]) { _, new in new }
+        let finalRefs = ActivityFileHelper.resolveNoteRefs(
+            body: clean,
+            preferredRefs: mergedPreferred,
+            vault: v
+        )
+
         do {
-            _ = try v.updateActivity(id: id, body: clean)
+            _ = try v.updateActivity(id: id, body: clean, noteRefs: finalRefs)
             editingActivityId = nil
             editingActivityDraft = ""
+            editingActivityNoteRefs.removeAll()
             state.objectWillChange.send()
         } catch {
             print("Failed to update activity:", error)
@@ -857,6 +882,7 @@ public struct TaskInspector: View {
             if editingActivityId == id {
                 editingActivityId = nil
                 editingActivityDraft = ""
+                editingActivityNoteRefs.removeAll()
             }
             state.objectWillChange.send()
         } catch {
