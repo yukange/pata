@@ -17,6 +17,7 @@ public struct TodayView: View {
     @State private var localPlanTaskIds: [String] = []
 
     @State private var quickActivityText: String = ""
+    @State private var quickActivityNoteRefs: [String: String] = [:]
     @State private var isCreatingActivity: Bool = false
 
     public enum CandidateTab: String, CaseIterable {
@@ -280,7 +281,7 @@ public struct TodayView: View {
 
                     // Section: Plan
                     planSection
-                        .zIndex(100)
+                        .zIndex(isDropdownVisible ? 100 : 10)
 
                     // Thin separator
                     Rectangle()
@@ -291,7 +292,7 @@ public struct TodayView: View {
 
                     // Section: Activity Timeline
                     activitySection
-                        .zIndex(1)
+                        .zIndex(isDropdownVisible ? 1 : 50)
                 }
                 .padding(.horizontal, 48)
                 .padding(.top, 24)
@@ -820,12 +821,15 @@ public struct TodayView: View {
             // Activity Composer Box
             ActivityComposerBox(
                 text: $quickActivityText,
+                pendingNoteRefs: $quickActivityNoteRefs,
                 placeholder: "记录进展...",
                 fontSize: 13,
                 inputHeight: 64,
+                dropdownPlacement: .below,
                 state: state,
-                onSubmit: { body in submitActivity(body) }
+                onSubmitWithRefs: { body, refs in submitActivity(body, noteRefs: refs) }
             )
+            .zIndex(50)
 
             // Timeline Items
             if timelineItems.isEmpty {
@@ -895,15 +899,22 @@ public struct TodayView: View {
         }
     }
 
-    private func submitActivity(_ bodyText: String? = nil) {
+    private func submitActivity(_ bodyText: String? = nil, noteRefs: [String: String]? = nil) {
         let textToUse = bodyText ?? quickActivityText
         let clean = textToUse.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, let v = state.vault else { return }
 
+        let finalRefs = ActivityFileHelper.resolveNoteRefs(
+            body: clean,
+            preferredRefs: noteRefs ?? quickActivityNoteRefs,
+            vault: v
+        )
+
         do {
-            _ = try v.createActivity(date: state.todayDateString, body: clean)
+            _ = try v.createActivity(date: state.todayDateString, body: clean, noteRefs: finalRefs)
             LogoAnimationCoordinator.shared.playSuccess()
             quickActivityText = ""
+            quickActivityNoteRefs.removeAll()
             state.objectWillChange.send()
         } catch {
             print("Create activity failed:", error)
