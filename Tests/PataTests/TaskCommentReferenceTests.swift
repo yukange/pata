@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import AppKit
 @testable import PataCore
 @testable import PataUI
 
@@ -151,5 +152,97 @@ struct TaskCommentReferenceTests {
         let actAfterUpdate = reloadedTaskAfterUpdate?.activities.first
         #expect(actAfterUpdate?.noteRefs["二次评审"] == note2.id)
         #expect(actAfterUpdate?.noteRefs["架构设计"] == nil)
+    }
+
+    @Test("ActivityTextFormatter strips wikilink brackets, preserves literal filenames, and applies underline styling")
+    func testActivityTextFormatterStripsBracketsAndAppliesUnderline() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("pata_formatter_test_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let vault = try Vault(rootPath: tmpDir.path)
+        _ = try vault.createNote(title: "架构设计", body: "# 架构")
+        _ = try vault.importFileData("pdf".data(using: .utf8)!, filename: "report_v1_final.pdf")
+        _ = try vault.importFileData("pdf".data(using: .utf8)!, filename: "spec.pdf")
+
+        let raw = "参考 [[架构设计]] 与 [[report_v1_final.pdf]]，附件 [需求规范](../files/spec.pdf)，字面量 \\[[原文]]"
+        let linkColor = NSColor.systemBlue
+        let nsAttr = ActivityTextFormatter.buildNSAttributedString(
+            from: raw,
+            vault: vault,
+            baseFont: .systemFont(ofSize: 14),
+            textColor: .labelColor,
+            linkColor: linkColor
+        )
+
+        let rendered = nsAttr.string
+        #expect(rendered == "参考 架构设计 与 report_v1_final.pdf，附件 需求规范，字面量 [[原文]]")
+        #expect(!rendered.contains("[[架构设计]]"))
+        #expect(!rendered.contains("[[report_v1_final.pdf]]"))
+
+        let nsRendered = rendered as NSString
+        let noteRange = nsRendered.range(of: "架构设计")
+        #expect(noteRange.location != NSNotFound)
+        let noteAttrs = nsAttr.attributes(at: noteRange.location, effectiveRange: nil)
+        #expect((noteAttrs[.link] as? URL)?.absoluteString == "pata://note?name=%E6%9E%B6%E6%9E%84%E8%AE%BE%E8%AE%A1")
+        #expect((noteAttrs[.underlineStyle] as? Int) == NSUnderlineStyle.single.rawValue)
+        #expect(noteAttrs[.underlineColor] != nil)
+        #expect((noteAttrs[.foregroundColor] as? NSColor) == linkColor)
+
+        let fileWikiRange = nsRendered.range(of: "report_v1_final.pdf")
+        #expect(fileWikiRange.location != NSNotFound)
+        let fileWikiAttrs = nsAttr.attributes(at: fileWikiRange.location, effectiveRange: nil)
+        #expect((fileWikiAttrs[.link] as? URL)?.absoluteString == "pata://file?path=report_v1_final.pdf")
+        #expect((fileWikiAttrs[.underlineStyle] as? Int) == NSUnderlineStyle.single.rawValue)
+
+        let mdFileRange = nsRendered.range(of: "需求规范")
+        #expect(mdFileRange.location != NSNotFound)
+        let mdFileAttrs = nsAttr.attributes(at: mdFileRange.location, effectiveRange: nil)
+        #expect((mdFileAttrs[.link] as? URL)?.host == "file")
+        #expect((mdFileAttrs[.underlineStyle] as? Int) == NSUnderlineStyle.single.rawValue)
+
+        let escapedRange = nsRendered.range(of: "[[原文]]")
+        #expect(escapedRange.location != NSNotFound)
+        let escapedAttrs = nsAttr.attributes(at: escapedRange.location, effectiveRange: nil)
+        #expect(escapedAttrs[.link] == nil)
+        #expect(escapedAttrs[.underlineStyle] == nil)
+    }
+
+    @Test("ActivityLinkNSTextView measures layout, disables URL tooltips, and computes distinct hover link colors")
+    @MainActor
+    func testActivityLinkNSTextViewBehavior() {
+        let lightColors = ActivityTextFormatter.resolvedLinkColors(baseAccent: .systemBlue, isDark: false)
+        #expect(lightColors.normal != lightColors.hover)
+
+        let darkColors = ActivityTextFormatter.resolvedLinkColors(baseAccent: .systemBlue, isDark: true)
+        #expect(darkColors.normal != darkColors.hover)
+
+        let nsAttr = ActivityTextFormatter.buildNSAttributedString(
+            from: "打开 [[架构设计]] 查看详细说明，这里是一段比较长的文本用于测试自动换行和高度计算是否准确。",
+            vault: nil,
+            baseFont: .systemFont(ofSize: 14),
+            textColor: .labelColor,
+            linkColor: lightColors.normal
+        )
+
+        let tv = ActivityLinkNSTextView()
+        let coordinator = ActivityLinkTextRepresentable.Coordinator(onOpenURL: { _ in true })
+        tv.delegate = coordinator
+        tv.updateContent(nsAttr, hoverColor: lightColors.hover)
+
+        #expect(tv.linkTextAttributes?.isEmpty == true)
+        #expect(tv.isEditable == false)
+        #expect(tv.isSelectable == true)
+
+        let singleLineOrWrapped = tv.measureSize(forProposedWidth: 220)
+        #expect(singleLineOrWrapped.width == 220)
+        #expect(singleLineOrWrapped.height > 20)
+
+        let wider = tv.measureSize(forProposedWidth: 600)
+        #expect(wider.width == 600)
+        #expect(wider.height <= singleLineOrWrapped.height)
+
+        let tooltip = coordinator.textView(tv, willDisplayToolTip: "pata://note?name=test", forCharacterAt: 3)
+        #expect(tooltip == nil)
     }
 }

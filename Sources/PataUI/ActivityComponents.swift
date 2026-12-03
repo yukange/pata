@@ -261,9 +261,220 @@ public struct ActivityImageView: View {
     }
 }
 
+// MARK: - Activity Text Formatter
+
+public enum ActivityTextFormatter {
+    private static let wikilinkRegex = try! NSRegularExpression(pattern: #"\\?\[\[([^\[\]\n]+)\]\]"#)
+
+    /// Converts raw activity text into an `AttributedString`, stripping `[[ ]]` brackets around
+    /// unescaped wiki-links and resolving vault file links while preserving literal filenames
+    /// and surrounding inline Markdown formatting.
+    public static func buildAttributedString(from text: String, vault: Vault?) -> AttributedString {
+        let nsText = text as NSString
+        let fullRange = NSRange(location: 0, length: nsText.length)
+
+        enum LinkMatchKind {
+            case escapedWikilink(title: String)
+            case wikilink(title: String)
+            case fileLink(label: String, cleanPath: String)
+        }
+
+        var collected: [(range: NSRange, kind: LinkMatchKind)] = []
+
+        for match in wikilinkRegex.matches(in: text, options: [], range: fullRange) {
+            let fullStr = nsText.substring(with: match.range(at: 0))
+            let title = nsText.substring(with: match.range(at: 1))
+            let kind: LinkMatchKind = fullStr.hasPrefix("\\")
+                ? .escapedWikilink(title: title)
+                : .wikilink(title: title)
+            collected.append((match.range(at: 0), kind))
+        }
+
+        for match in ActivityFileHelper.mdFileLinkRegex.matches(in: text, options: [], range: fullRange) {
+            let label = nsText.substring(with: match.range(at: 1))
+            let urlStr = nsText.substring(with: match.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanURL = urlStr.removingPercentEncoding ?? urlStr
+            if cleanURL.hasPrefix("files/") || cleanURL.hasPrefix("../files/") {
+                collected.append((match.range(at: 0), .fileLink(label: label, cleanPath: cleanURL)))
+            }
+        }
+
+        collected.sort { $0.range.location < $1.range.location }
+
+        var sentinel = "PATALINKTOKEN"
+        while text.contains(sentinel) {
+            sentinel += "X"
+        }
+
+        var cachedFileNames: Set<String>?
+        var rewritten = ""
+        var replacements: [(token: String, displayText: String, url: URL?)] = []
+        var lastIndex = 0
+
+        for (idx, item) in collected.enumerated() {
+            guard item.range.location >= lastIndex else { continue }
+            if item.range.location > lastIndex {
+                rewritten += nsText.substring(with: NSRange(location: lastIndex, length: item.range.location - lastIndex))
+            }
+
+            let token = "\(sentinel)\(idx)Z"
+            switch item.kind {
+            case .escapedWikilink(let title):
+                replacements.append((token, "[[\(title)]]", nil))
+            case .wikilink(let title):
+                let isFile: Bool
+                if let vault {
+                    if vault.index.getFileResource(relativePath: "files/\(title)") != nil {
+                        isFile = true
+                    } else {
+                        if cachedFileNames == nil {
+                            cachedFileNames = Set(vault.index.listFiles().map(\.name))
+                        }
+                        isFile = cachedFileNames?.contains(title) ?? false
+                    }
+                } else {
+                    isFile = false
+                }
+                let targetURL = isFile
+                    ? internalURL(host: "file", queryKey: "path", value: title)
+                    : internalURL(host: "note", queryKey: "name", value: title)
+                replacements.append((token, title, URL(string: targetURL)))
+            case .fileLink(let label, let cleanPath):
+                let targetURL = internalURL(host: "file", queryKey: "path", value: cleanPath)
+                replacements.append((token, label, URL(string: targetURL)))
+            }
+
+            rewritten += token
+            lastIndex = item.range.location + item.range.length
+        }
+
+        if lastIndex < nsText.length {
+            rewritten += nsText.substring(with: NSRange(location: lastIndex, length: nsText.length - lastIndex))
+        }
+
+        var attributed = inlineMarkdownAttributedString(from: rewritten)
+        for item in replacements {
+            let plain = String(attributed.characters)
+            if let strRange = plain.range(of: item.token),
+               let lower = AttributedString.Index(strRange.lowerBound, within: attributed),
+               let upper = AttributedString.Index(strRange.upperBound, within: attributed) {
+                let attrRange = lower..<upper
+                var chunk = AttributedString(item.displayText)
+                chunk.inlinePresentationIntent = attributed[attrRange].inlinePresentationIntent
+                chunk.link = item.url
+                attributed.replaceSubrange(attrRange, with: chunk)
+            }
+        }
+
+        return attributed
+    }
+
+    /// Builds a styled `NSAttributedString` for read-only display in `ActivityLinkNSTextView`.
+    public static func buildNSAttributedString(
+        from text: String,
+        vault: Vault?,
+        baseFont: NSFont = .systemFont(ofSize: 14),
+        textColor: NSColor = .labelColor,
+        linkColor: NSColor
+    ) -> NSAttributedString {
+        let attributed = buildAttributedString(from: text, vault: vault)
+        let mutable = NSMutableAttributedString()
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 3
+        paragraph.lineBreakMode = .byWordWrapping
+
+        for run in attributed.runs {
+            let chunk = String(attributed[run.range].characters)
+            guard !chunk.isEmpty else { continue }
+
+            var font = baseFont
+            if let intent = run.inlinePresentationIntent {
+                if intent.contains(.code) {
+                    font = NSFont.monospacedSystemFont(ofSize: max(11, baseFont.pointSize - 1), weight: .regular)
+                } else {
+                    if intent.contains(.stronglyEmphasized) {
+                        font = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)
+                    }
+                    if intent.contains(.emphasized) {
+                        font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
+                    }
+                }
+            }
+
+            var attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .paragraphStyle: paragraph
+            ]
+
+            if let intent = run.inlinePresentationIntent, intent.contains(.strikethrough) {
+                attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+            }
+
+            if let url = run.link {
+                attrs[.link] = url
+                attrs[.foregroundColor] = linkColor
+                attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                attrs[.underlineColor] = linkColor.withAlphaComponent(0.55)
+            } else {
+                attrs[.foregroundColor] = textColor
+            }
+
+            mutable.append(NSAttributedString(string: chunk, attributes: attrs))
+        }
+
+        return mutable
+    }
+
+    static func resolveSRGB(_ color: NSColor, isDark: Bool) -> NSColor {
+        let appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+        var resolved = color
+        if let appearance {
+            appearance.performAsCurrentDrawingAppearance {
+                resolved = color.usingColorSpace(.sRGB) ?? color
+            }
+        } else {
+            resolved = color.usingColorSpace(.sRGB) ?? color
+        }
+        return resolved
+    }
+
+    /// Resolves normal and hover link colors for the active appearance.
+    static func resolvedLinkColors(baseAccent: NSColor, isDark: Bool) -> (normal: NSColor, hover: NSColor) {
+        let resolved = resolveSRGB(baseAccent, isDark: isDark)
+
+        let hover: NSColor
+        if isDark {
+            hover = resolved.blended(withFraction: 0.22, of: .white) ?? resolved
+        } else {
+            hover = resolved.blended(withFraction: 0.28, of: .black) ?? resolved
+        }
+        return (resolved, hover)
+    }
+
+    private static func inlineMarkdownAttributedString(from segment: String) -> AttributedString {
+        if let attr = try? AttributedString(
+            markdown: segment,
+            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            return attr
+        }
+        return AttributedString(segment)
+    }
+
+    private static func internalURL(host: String, queryKey: String, value: String) -> String {
+        var comps = URLComponents()
+        comps.scheme = "pata"
+        comps.host = host
+        comps.queryItems = [URLQueryItem(name: queryKey, value: value)]
+        return comps.string ?? "pata://\(host)"
+    }
+}
+
 // MARK: - Activity Text View
 
 public struct ActivityTextView: View {
+    @Environment(\.colorScheme) private var colorScheme
     public let text: String
     @ObservedObject public var state: AppState
     public let noteRefs: [String: String]
@@ -283,31 +494,38 @@ public struct ActivityTextView: View {
             ForEach(contentBlocks) { block in
                 switch block {
                 case .text(let str):
-                    Text(attributedText(for: str))
-                        .font(.system(size: 14))
-                        .foregroundColor(.primary)
-                        .lineSpacing(3)
-                        .textSelection(.enabled)
+                    ActivityLinkTextRepresentable(
+                        text: str,
+                        vault: state.vault,
+                        customAccentColor: state.customAccentColor,
+                        colorScheme: colorScheme,
+                        onOpenURL: handleURL
+                    )
                 case .image(let alt, let path):
                     ActivityImageView(alt: alt, path: path, state: state)
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .environment(\.openURL, OpenURLAction { url in
-            if url.scheme == "pata", url.host == "note" {
-                let targetName = extractTargetParam(from: url, queryKey: "name")
-                if let targetId = noteDestination(named: targetName) {
-                    state.navigateToNote(noteId: targetId)
-                }
-                return .handled
-            } else if url.scheme == "pata", url.host == "file" {
-                let targetPath = extractTargetParam(from: url, queryKey: "path")
-                openFile(targetPath)
-                return .handled
+    }
+
+    @discardableResult
+    private func handleURL(_ url: URL) -> Bool {
+        if url.scheme == "pata", url.host == "note" {
+            let targetName = extractTargetParam(from: url, queryKey: "name")
+            if let targetId = noteDestination(named: targetName) {
+                state.navigateToNote(noteId: targetId)
             }
-            return .systemAction
-        })
+            return true
+        } else if url.scheme == "pata", url.host == "file" {
+            let targetPath = extractTargetParam(from: url, queryKey: "path")
+            openFile(targetPath)
+            return true
+        } else if url.scheme == "http" || url.scheme == "https" {
+            NSWorkspace.shared.open(url)
+            return true
+        }
+        return false
     }
 
     private func extractTargetParam(from url: URL, queryKey: String) -> String {
@@ -330,105 +548,304 @@ public struct ActivityTextView: View {
             NSWorkspace.shared.open(URL(fileURLWithPath: full))
         }
     }
+}
 
-    private func attributedText(for str: String) -> AttributedString {
-        let converted = convertLinksToMarkdown(text: str)
-        if let attr = try? AttributedString(markdown: converted, options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
-            return attr
+// MARK: - AppKit Link Text View (Underline + Pointing Hand + Hover Highlight)
+
+@MainActor
+struct ActivityLinkTextRepresentable: NSViewRepresentable {
+    let text: String
+    let vault: Vault?
+    let customAccentColor: Color?
+    let colorScheme: ColorScheme
+    let onOpenURL: (URL) -> Bool
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onOpenURL: onOpenURL)
+    }
+
+    func makeNSView(context: Context) -> ActivityLinkNSTextView {
+        let tv = ActivityLinkNSTextView()
+        tv.delegate = context.coordinator
+        applyContent(to: tv)
+        return tv
+    }
+
+    func updateNSView(_ nsView: ActivityLinkNSTextView, context: Context) {
+        context.coordinator.onOpenURL = onOpenURL
+        applyContent(to: nsView)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: ActivityLinkNSTextView, context: Context) -> CGSize? {
+        return nsView.measureSize(forProposedWidth: proposal.width)
+    }
+
+    private func applyContent(to textView: ActivityLinkNSTextView) {
+        let isDark = colorScheme == .dark
+        let baseAccent = customAccentColor.map { NSColor($0) } ?? NSColor.controlAccentColor
+        let colors = ActivityTextFormatter.resolvedLinkColors(baseAccent: baseAccent, isDark: isDark)
+        let resolvedLabel = ActivityTextFormatter.resolveSRGB(.labelColor, isDark: isDark)
+
+        let nsAttr = ActivityTextFormatter.buildNSAttributedString(
+            from: text,
+            vault: vault,
+            baseFont: .systemFont(ofSize: 14),
+            textColor: resolvedLabel,
+            linkColor: colors.normal
+        )
+        textView.updateContent(nsAttr, hoverColor: colors.hover)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var onOpenURL: (URL) -> Bool
+
+        init(onOpenURL: @escaping (URL) -> Bool) {
+            self.onOpenURL = onOpenURL
         }
-        return AttributedString(str)
-    }
 
-    private func convertLinksToMarkdown(text: String) -> String {
-        // 1. Convert wikilinks: [[name]]
-        var result = convertWikilinks(text: text)
-
-        // 2. Convert standard markdown file links: [label](files/...) or [label](../files/...)
-        result = convertFileLinks(text: result)
-
-        return result
-    }
-
-    private func internalURL(host: String, queryKey: String, value: String) -> String {
-        var comps = URLComponents()
-        comps.scheme = "pata"
-        comps.host = host
-        comps.queryItems = [URLQueryItem(name: queryKey, value: value)]
-        return comps.string ?? "pata://\(host)"
-    }
-
-    private func convertWikilinks(text: String) -> String {
-        let pattern = #"\\?\[\[([^\[\]\n]+)\]\]"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
-
-        let nsText = text as NSString
-        let matches = regex.matches(in: text, options: [], range: NSRange(location: 0, length: nsText.length))
-        var result = ""
-        var lastIndex = 0
-
-        for match in matches {
-            let fullRange = match.range(at: 0)
-            let titleRange = match.range(at: 1)
-            let fullStr = nsText.substring(with: fullRange)
-
-            if fullRange.location > lastIndex {
-                result += nsText.substring(with: NSRange(location: lastIndex, length: fullRange.location - lastIndex))
-            }
-
-            let title = nsText.substring(with: titleRange)
-            if fullStr.hasPrefix("\\") {
-                result += "\\[[\(title)\\]]"
-            } else if let v = state.vault, v.index.getFileResource(relativePath: "files/\(title)") != nil || v.index.listFiles().contains(where: { $0.name == title }) {
-                let targetURL = internalURL(host: "file", queryKey: "path", value: title)
-                result += "[\\[[\(title)\\]]](\(targetURL))"
+        func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
+            let url: URL?
+            if let u = link as? URL {
+                url = u
+            } else if let nsUrl = link as? NSURL {
+                url = nsUrl as URL
+            } else if let str = link as? String {
+                url = URL(string: str)
             } else {
-                let targetURL = internalURL(host: "note", queryKey: "name", value: title)
-                result += "[\\[[\(title)\\]]](\(targetURL))"
+                url = nil
             }
-            lastIndex = fullRange.location + fullRange.length
+            guard let url else { return false }
+            return onOpenURL(url)
         }
 
-        if lastIndex < nsText.length {
-            result += nsText.substring(with: NSRange(location: lastIndex, length: nsText.length - lastIndex))
+        func textView(_ textView: NSTextView, willDisplayToolTip tooltip: String, forCharacterAt charIndex: Int) -> String? {
+            // Suppress default URL tooltips (e.g. pata://note?name=...) on hover
+            return nil
         }
+    }
+}
 
-        return result
+final class ActivityLinkNSTextView: NSTextView {
+    private var hoverTrackingArea: NSTrackingArea?
+    private var hoveredLinkRange: NSRange?
+    private var hoverLinkColor: NSColor = .controlAccentColor
+
+    override init(frame frameRect: NSRect, textContainer: NSTextContainer?) {
+        super.init(frame: frameRect, textContainer: textContainer)
+        setup()
     }
 
-    private func convertFileLinks(text: String) -> String {
-        let nsText = text as NSString
-        let matches = ActivityFileHelper.mdFileLinkRegex.matches(in: text, options: [], range: NSRange(location: 0, length: nsText.length))
-        var result = ""
-        var lastIndex = 0
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setup()
+    }
 
-        for match in matches {
-            let fullRange = match.range(at: 0)
-            let labelRange = match.range(at: 1)
-            let urlRange = match.range(at: 2)
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setup()
+    }
 
-            let label = nsText.substring(with: labelRange)
-            let urlStr = nsText.substring(with: urlRange).trimmingCharacters(in: .whitespacesAndNewlines)
+    private func setup() {
+        isEditable = false
+        isSelectable = true
+        isRichText = true
+        importsGraphics = false
+        drawsBackground = false
+        focusRingType = .none
+        allowsUndo = false
+        usesFindBar = false
+        textContainerInset = .zero
+        textContainer?.lineFragmentPadding = 0
+        textContainer?.widthTracksTextView = false
+        isHorizontallyResizable = false
+        isVerticallyResizable = false
+        // Empty linkTextAttributes lets our per-run underline/color & hover temporary attributes take full effect
+        linkTextAttributes = [:]
+    }
 
-            if fullRange.location > lastIndex {
-                result += nsText.substring(with: NSRange(location: lastIndex, length: fullRange.location - lastIndex))
-            }
+    func updateContent(_ attributed: NSAttributedString, hoverColor: NSColor) {
+        self.hoverLinkColor = hoverColor
+        if let storage = textStorage, storage.isEqual(to: attributed) {
+            return
+        }
+        clearHoverHighlight()
+        textStorage?.setAttributedString(attributed)
+        if bounds.width > 0 {
+            textContainer?.containerSize = NSSize(width: bounds.width, height: .greatestFiniteMagnitude)
+        }
+        invalidateIntrinsicContentSize()
+        window?.invalidateCursorRects(for: self)
+        needsDisplay = true
+    }
 
-            let cleanURL = urlStr.removingPercentEncoding ?? urlStr
-            if cleanURL.hasPrefix("files/") || cleanURL.hasPrefix("../files/") {
-                let targetURL = internalURL(host: "file", queryKey: "path", value: cleanURL)
-                result += "[\(label)](\(targetURL))"
-            } else {
-                result += nsText.substring(with: fullRange)
-            }
-
-            lastIndex = fullRange.location + fullRange.length
+    func measureSize(forProposedWidth proposedWidth: CGFloat?) -> CGSize {
+        guard let layoutManager, let textContainer else {
+            return CGSize(width: proposedWidth ?? 200, height: 18)
         }
 
-        if lastIndex < nsText.length {
-            result += nsText.substring(with: NSRange(location: lastIndex, length: nsText.length - lastIndex))
+        let previousSize = textContainer.containerSize
+        let isConstrained: Bool
+        let targetWidth: CGFloat
+
+        if let w = proposedWidth, w.isFinite {
+            if w <= 0 {
+                return CGSize(width: 0, height: 18)
+            }
+            targetWidth = w
+            isConstrained = true
+        } else {
+            targetWidth = .greatestFiniteMagnitude
+            isConstrained = false
         }
 
-        return result
+        textContainer.containerSize = NSSize(width: targetWidth, height: .greatestFiniteMagnitude)
+        layoutManager.ensureLayout(for: textContainer)
+        let used = layoutManager.usedRect(for: textContainer)
+
+        if bounds.width > 0 {
+            textContainer.containerSize = NSSize(width: bounds.width, height: .greatestFiniteMagnitude)
+        } else {
+            textContainer.containerSize = previousSize
+        }
+
+        let measuredWidth = isConstrained ? targetWidth : max(1, ceil(used.width))
+        let measuredHeight = max(18, ceil(used.height))
+        return CGSize(width: measuredWidth, height: measuredHeight)
+    }
+
+    override func layout() {
+        super.layout()
+        if let textContainer, bounds.width > 0, abs(textContainer.containerSize.width - bounds.width) > 0.5 {
+            textContainer.containerSize = NSSize(width: bounds.width, height: .greatestFiniteMagnitude)
+            window?.invalidateCursorRects(for: self)
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = hoverTrackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        guard let storage = textStorage,
+              let layoutManager,
+              let textContainer,
+              storage.length > 0 else { return }
+
+        layoutManager.ensureLayout(for: textContainer)
+        let fullRange = NSRange(location: 0, length: storage.length)
+        storage.enumerateAttribute(.link, in: fullRange, options: []) { value, range, _ in
+            guard value != nil else { return }
+            let glyphRange = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            layoutManager.enumerateEnclosingRects(
+                forGlyphRange: glyphRange,
+                withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
+                in: textContainer
+            ) { rect, _ in
+                let adjusted = rect.offsetBy(dx: self.textContainerOrigin.x, dy: self.textContainerOrigin.y)
+                self.addCursorRect(adjusted, cursor: .pointingHand)
+            }
+        }
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let newHovered = linkRange(at: event.locationInWindow)
+        if newHovered != hoveredLinkRange {
+            clearHoverHighlight()
+            if let range = newHovered {
+                applyHoverHighlight(for: range)
+            }
+            hoveredLinkRange = newHovered
+        }
+
+        if newHovered != nil {
+            NSCursor.pointingHand.set()
+        } else {
+            super.mouseMoved(with: event)
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        clearHoverHighlight()
+        super.mouseExited(with: event)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        if selectedRange().length > 0 {
+            return super.menu(for: event)
+        }
+        return nil
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        nextResponder?.scrollWheel(with: event)
+    }
+
+    private func linkRange(at windowPoint: NSPoint) -> NSRange? {
+        guard let layoutManager,
+              let textContainer,
+              let storage = textStorage,
+              storage.length > 0 else { return nil }
+
+        let viewPoint = convert(windowPoint, from: nil)
+        guard bounds.contains(viewPoint) else { return nil }
+
+        let containerPoint = NSPoint(
+            x: viewPoint.x - textContainerOrigin.x,
+            y: viewPoint.y - textContainerOrigin.y
+        )
+
+        layoutManager.ensureLayout(for: textContainer)
+        var fraction: CGFloat = 0
+        let charIndex = layoutManager.characterIndex(
+            for: containerPoint,
+            in: textContainer,
+            fractionOfDistanceBetweenInsertionPoints: &fraction
+        )
+        guard charIndex < storage.length else { return nil }
+
+        let glyphIndex = layoutManager.glyphIndexForCharacter(at: charIndex)
+        let glyphRect = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyphIndex, length: 1), in: textContainer)
+        let adjustedRect = glyphRect.offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
+        guard adjustedRect.contains(viewPoint) else { return nil }
+
+        var effectiveRange = NSRange(location: 0, length: 0)
+        if storage.attribute(.link, at: charIndex, effectiveRange: &effectiveRange) != nil {
+            return effectiveRange
+        }
+        return nil
+    }
+
+    private func applyHoverHighlight(for range: NSRange) {
+        guard let layoutManager, let storage = textStorage else { return }
+        guard range.location != NSNotFound, range.location + range.length <= storage.length else { return }
+        layoutManager.addTemporaryAttributes([
+            .foregroundColor: hoverLinkColor,
+            .underlineColor: hoverLinkColor,
+            .underlineStyle: NSUnderlineStyle.single.rawValue
+        ], forCharacterRange: range)
+    }
+
+    private func clearHoverHighlight() {
+        defer { hoveredLinkRange = nil }
+        guard let layoutManager, let storage = textStorage, let old = hoveredLinkRange else { return }
+        let safeRange = NSIntersectionRange(old, NSRange(location: 0, length: storage.length))
+        guard safeRange.length > 0 else { return }
+        layoutManager.removeTemporaryAttribute(.foregroundColor, forCharacterRange: safeRange)
+        layoutManager.removeTemporaryAttribute(.underlineColor, forCharacterRange: safeRange)
+        layoutManager.removeTemporaryAttribute(.underlineStyle, forCharacterRange: safeRange)
     }
 }
 
