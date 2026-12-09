@@ -581,7 +581,7 @@ public struct ActivityComposerBox: View {
 
         if let tv = bridge.textView, let range = suggestionTriggerRange {
             let nsStr = tv.string as NSString
-            if range.location + range.length <= nsStr.length {
+            if NSMaxRange(range) <= nsStr.length {
                 tv.replaceText(in: range, with: replacement)
             } else {
                 tv.insertTextAtCursor(replacement)
@@ -960,18 +960,31 @@ public final class CommentNSTextView: NSTextView {
     }
 
     public func replaceText(in range: NSRange, with string: String) {
-        guard range.location != NSNotFound, range.location + range.length <= (self.string as NSString).length else {
+        var effectiveRange = range
+        if range.length > 0, self.hasMarkedText() {
+            let marked = self.markedRange()
+            if marked.location != NSNotFound, marked.length > 0 {
+                let overlapsMarkedText = NSIntersectionRange(range, marked).length > 0
+                let continuesIntoMarkedText = NSMaxRange(range) == marked.location
+                if overlapsMarkedText || continuesIntoMarkedText {
+                    effectiveRange = NSUnionRange(range, marked)
+                    self.unmarkText()
+                }
+            }
+        }
+
+        guard effectiveRange.location != NSNotFound, NSMaxRange(effectiveRange) <= (self.string as NSString).length else {
             return
         }
-        if self.shouldChangeText(in: range, replacementString: string) {
+        if self.shouldChangeText(in: effectiveRange, replacementString: string) {
             if let textStorage = self.textStorage {
-                textStorage.replaceCharacters(in: range, with: string)
+                textStorage.replaceCharacters(in: effectiveRange, with: string)
                 self.didChangeText()
-                let newCursor = range.location + (string as NSString).length
+                let newCursor = effectiveRange.location + (string as NSString).length
                 self.setSelectedRange(NSRange(location: newCursor, length: 0))
                 self.scrollRangeToVisible(NSRange(location: newCursor, length: 0))
             } else {
-                self.insertText(string, replacementRange: range)
+                self.insertText(string, replacementRange: effectiveRange)
             }
         }
     }
@@ -1071,6 +1084,10 @@ public final class CommentNSTextView: NSTextView {
     }
 
     public override func keyDown(with event: NSEvent) {
+        if hasMarkedText(), (event.keyCode == 36 || event.keyCode == 76), !event.modifierFlags.contains(.command) {
+            super.keyDown(with: event)
+            return
+        }
         if let handled = onKeyDownSpecial?(event), handled {
             return
         }

@@ -1,6 +1,7 @@
 import Testing
 import Foundation
 import AppKit
+import SwiftUI
 @testable import PataCore
 @testable import PataUI
 
@@ -244,5 +245,92 @@ struct TaskCommentReferenceTests {
 
         let tooltip = coordinator.textView(tv, willDisplayToolTip: "pata://note?name=test", forCharacterAt: 3)
         #expect(tooltip == nil)
+    }
+
+    @Test("Composer replaces only the reference fragment after cursor movement")
+    @MainActor
+    func testComposerReplacesOnlyReferenceFragmentAfterCursorMovement() throws {
+        final class Model: ObservableObject {
+            @Published var text = "abc"
+        }
+        struct Harness: View {
+            @ObservedObject var model: Model
+            let state: AppState
+            var body: some View {
+                ActivityComposerBox(
+                    text: $model.text,
+                    placeholder: "记录进展...",
+                    fontSize: 12,
+                    inputHeight: 52,
+                    state: state,
+                    onSubmit: { (_: String) in }
+                )
+                .padding(12)
+                .frame(width: 400, height: 100)
+            }
+        }
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("pata_composer_range_test_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let bootVault = try Vault(rootPath: tmpDir.path)
+        _ = try bootVault.createNote(title: "测试笔记", body: "内容")
+        let state = AppState(loadPreferences: false, watchDayRollover: false)
+        state.openVault(path: tmpDir.path, persist: false)
+        defer { state.vault?.stopWatcher() }
+
+        let model = Model()
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 140),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let hosting = NSHostingView(rootView: Harness(model: model, state: state))
+        window.contentView = hosting
+        window.orderFrontRegardless()
+        window.layoutIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+        window.layoutIfNeeded()
+        defer { window.orderOut(nil) }
+
+        func findScroll(_ view: NSView) -> CommentScrollView? {
+            if let hit = view as? CommentScrollView { return hit }
+            for sub in view.subviews {
+                if let hit = findScroll(sub) { return hit }
+            }
+            return nil
+        }
+        guard let scroll = findScroll(hosting) else {
+            Issue.record("composer scroll view not found")
+            return
+        }
+
+        let tv = scroll.textView
+        window.makeFirstResponder(tv)
+        tv.setSelectedRange(NSRange(location: 0, length: 0))
+        tv.insertTextAtCursor("[[")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        #expect(tv.string == "[[abc")
+
+        tv.setSelectedRange(NSRange(location: 3, length: 0))
+        let returnEvent = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "\r",
+            charactersIgnoringModifiers: "\r",
+            isARepeat: false,
+            keyCode: 36
+        )!
+        tv.keyDown(with: returnEvent)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        window.layoutIfNeeded()
+
+        #expect(tv.string == "[[测试笔记]] abc")
+        #expect(model.text == "[[测试笔记]] abc")
     }
 }
