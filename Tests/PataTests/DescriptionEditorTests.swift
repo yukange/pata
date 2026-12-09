@@ -305,6 +305,53 @@ struct DescriptionEditorTests {
         #expect(tv.selectedRange().location == (tv.string as NSString).length)
     }
 
+    @Test("Return during IME composition is not consumed by reference suggestions")
+    @MainActor
+    func testCommentReturnDuringMarkedTextBypassesSuggestionKeys() {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 90),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let tv = CommentNSTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 52))
+        window.contentView?.addSubview(tv)
+        window.orderFrontRegardless()
+        window.makeFirstResponder(tv)
+        defer { window.orderOut(nil) }
+
+        tv.string = "[["
+        tv.setSelectedRange(NSRange(location: 2, length: 0))
+        tv.setMarkedText(
+            "ce",
+            selectedRange: NSRange(location: 2, length: 0),
+            replacementRange: NSRange(location: 2, length: 0)
+        )
+        #expect(tv.hasMarkedText())
+
+        var specialKeyPresses: [UInt16] = []
+        tv.onKeyDownSpecial = { event in
+            specialKeyPresses.append(event.keyCode)
+            return true
+        }
+        let returnEvent = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "\r",
+            charactersIgnoringModifiers: "\r",
+            isARepeat: false,
+            keyCode: 36
+        )!
+        tv.keyDown(with: returnEvent)
+
+        #expect(specialKeyPresses.isEmpty)
+        #expect(tv.string == "[[\n")
+    }
+
     @Test("Test Task Activity update and delete lifecycle")
     @MainActor
     func testTaskActivityUpdateAndDelete() throws {

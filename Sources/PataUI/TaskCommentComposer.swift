@@ -581,14 +581,8 @@ public struct ActivityComposerBox: View {
 
         if let tv = bridge.textView, let range = suggestionTriggerRange {
             let nsStr = tv.string as NSString
-            var replacementRange = range
-            let selectedLocation = tv.selectedRange().location
-            if selectedLocation != NSNotFound {
-                let triggerEnd = max(NSMaxRange(range), min(selectedLocation, nsStr.length))
-                replacementRange = NSRange(location: range.location, length: triggerEnd - range.location)
-            }
-            if NSMaxRange(replacementRange) <= nsStr.length {
-                tv.replaceText(in: replacementRange, with: replacement)
+            if NSMaxRange(range) <= nsStr.length {
+                tv.replaceText(in: range, with: replacement)
             } else {
                 tv.insertTextAtCursor(replacement)
             }
@@ -1090,6 +1084,10 @@ public final class CommentNSTextView: NSTextView {
     }
 
     public override func keyDown(with event: NSEvent) {
+        if hasMarkedText(), (event.keyCode == 36 || event.keyCode == 76), !event.modifierFlags.contains(.command) {
+            super.keyDown(with: event)
+            return
+        }
         if let handled = onKeyDownSpecial?(event), handled {
             return
         }

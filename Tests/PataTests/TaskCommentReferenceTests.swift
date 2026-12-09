@@ -247,11 +247,11 @@ struct TaskCommentReferenceTests {
         #expect(tooltip == nil)
     }
 
-    @Test("Composer inserts selected note reference while IME composition is active")
+    @Test("Composer replaces only the reference fragment after cursor movement")
     @MainActor
-    func testComposerInsertsReferenceDuringMarkedText() throws {
+    func testComposerReplacesOnlyReferenceFragmentAfterCursorMovement() throws {
         final class Model: ObservableObject {
-            @Published var text = ""
+            @Published var text = "abc"
         }
         struct Harness: View {
             @ObservedObject var model: Model
@@ -270,7 +270,7 @@ struct TaskCommentReferenceTests {
             }
         }
 
-        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("pata_composer_ime_test_\(UUID().uuidString)")
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("pata_composer_range_test_\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
         let bootVault = try Vault(rootPath: tmpDir.path)
@@ -308,15 +308,12 @@ struct TaskCommentReferenceTests {
 
         let tv = scroll.textView
         window.makeFirstResponder(tv)
+        tv.setSelectedRange(NSRange(location: 0, length: 0))
         tv.insertTextAtCursor("[[")
         RunLoop.current.run(until: Date().addingTimeInterval(0.15))
-        tv.setMarkedText(
-            "ce",
-            selectedRange: NSRange(location: 2, length: 0),
-            replacementRange: NSRange(location: 2, length: 0)
-        )
-        #expect(tv.hasMarkedText())
+        #expect(tv.string == "[[abc")
 
+        tv.setSelectedRange(NSRange(location: 3, length: 0))
         let returnEvent = NSEvent.keyEvent(
             with: .keyDown,
             location: .zero,
@@ -333,8 +330,7 @@ struct TaskCommentReferenceTests {
         RunLoop.current.run(until: Date().addingTimeInterval(0.5))
         window.layoutIfNeeded()
 
-        #expect(tv.string == "[[测试笔记]] ")
-        #expect(model.text == "[[测试笔记]] ")
-        #expect(!tv.hasMarkedText())
+        #expect(tv.string == "[[测试笔记]] abc")
+        #expect(model.text == "[[测试笔记]] abc")
     }
 }
